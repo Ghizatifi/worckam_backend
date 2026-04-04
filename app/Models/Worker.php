@@ -16,6 +16,8 @@ class Worker extends Model
     protected $casts = [
         'visible' => 'boolean',
         'busy' => 'boolean',
+        'latitude' => 'float',
+        'longitude' => 'float',
     ];
 
     public function user(): BelongsTo

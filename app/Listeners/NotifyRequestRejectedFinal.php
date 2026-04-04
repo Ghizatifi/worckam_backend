@@ -3,26 +3,15 @@
 namespace App\Listeners;
 
 use App\Events\RequestRejectedFinal;
-use App\Notifications\AppNotification;
-use App\Support\NotificationPayload;
-use Illuminate\Contracts\Queue\ShouldQueue;
 
-class NotifyRequestRejectedFinal implements ShouldQueue
+/**
+ * Push rejet : [RequestController::updateStatus] quand status = rejected
+ * ([PushAndStoreNotificationJob]). Évite le doublon avec [AppNotification].
+ */
+class NotifyRequestRejectedFinal
 {
-    public bool $afterCommit = true;
-
-    public string $queue = 'high';
-
     public function handle(RequestRejectedFinal $event): void
     {
-        $serviceRequest = $event->serviceRequest->loadMissing('user');
-
-        if (!$serviceRequest->user) {
-            return;
-        }
-
-        $serviceRequest->user->notify(
-            new AppNotification(NotificationPayload::requestRejectedFinal($serviceRequest), 'customer')
-        );
+        // Intentionnellement vide : voir RequestController::dispatchRequestStatusChangePush.
     }
 }

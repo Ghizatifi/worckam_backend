@@ -26,10 +26,13 @@ class FcmChannel
 
         try {
             $payload = $notification->toFcm($notifiable);
+            // Aligner avec les canaux créés côté Flutter ([AppNotificationService]) : importance max + son.
             $result = $this->fcmService->sendToTokens(
                 (array) $tokens,
                 $payload['notification'] ?? [],
                 $payload['data'] ?? [],
+                $payload['priority'] ?? 'high',
+                $payload['android_channel_id'] ?? 'urgent_jobs',
             );
 
             if (!empty($result['invalid_tokens'])) {

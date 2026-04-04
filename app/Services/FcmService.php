@@ -6,6 +6,7 @@ use App\Models\DeviceToken;
 use App\Models\User;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class FcmService
 {
@@ -24,7 +25,7 @@ class FcmService
         array $data = [],
         ?string $appType = null,
         string $priority = 'high',
-        string $channelId = 'default'
+        string $channelId = 'urgent_jobs'
     ): void {
         $tokensQuery = DeviceToken::query()->where('user_id', $user->id);
 
@@ -36,8 +37,19 @@ class FcmService
         $tokens = array_values(array_unique($tokens));
 
         if (empty($tokens)) {
+            Log::warning('[fcm] sendToUser: aucun device token', [
+                'user_id' => $user->id,
+                'app_type_filter' => $appType,
+            ]);
+
             return;
         }
+
+        Log::info('[fcm] sendToUser', [
+            'user_id' => $user->id,
+            'app_type_filter' => $appType,
+            'token_count' => count($tokens),
+        ]);
 
         $this->sendToTokens(
             $tokens,
@@ -93,15 +105,34 @@ class FcmService
         array $notification = [],
         array $data = [],
         string $priority = 'high',
-        string $channelId = 'default'
+        string $channelId = 'urgent_jobs'
     ): array {
         $tokens = array_values(array_unique(array_filter($tokens)));
         if (empty($tokens)) {
             return ['invalid_tokens' => []];
         }
 
-        $projectId = (string) config('services.fcm.project_id');
+        $projectId = $this->resolveProjectId();
         if (blank($projectId)) {
+            Log::error('[fcm] configuration: aucun project_id utilisable — aucun envoi FCM', [
+                'FCM_PROJECT_ID_env' => config('services.fcm.project_id') ?: '(vide)',
+                'hint' => 'Définissez FCM_PROJECT_ID dans .env (ID Firebase) ou assurez-vous que le JSON credentials contient la clé project_id, puis php artisan config:clear.',
+            ]);
+
+            return ['invalid_tokens' => []];
+        }
+
+        try {
+            $resolvedCredentialsPath = $this->resolveCredentialsFilePath();
+            Log::info('[fcm] configuration: prêt pour envoi', [
+                'project_id' => $projectId,
+                'credentials_path' => $resolvedCredentialsPath,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('[fcm] configuration: credentials invalides — aucun envoi', [
+                'message' => $e->getMessage(),
+            ]);
+
             return ['invalid_tokens' => []];
         }
 
@@ -112,6 +143,8 @@ class FcmService
         $invalidTokens = [];
 
         foreach ($tokens as $token) {
+            $tokenPreview = strlen($token) > 12 ? substr($token, 0, 6).'…'.substr($token, -4) : $token;
+
             try {
                 $response = $this->sendSingle(
                     $accessToken,
@@ -124,23 +157,75 @@ class FcmService
                 );
 
                 if ($response->successful()) {
+                    Log::info('[fcm] message envoyé', ['token' => $tokenPreview]);
+
                     continue;
                 }
+
+                Log::warning('[fcm] réponse HTTP non OK', [
+                    'status' => $response->status(),
+                    'body' => $response->body(),
+                    'token' => $tokenPreview,
+                ]);
 
                 if ($this->isInvalidTokenResponse($response)) {
                     $invalidTokens[] = $token;
                 }
-            } catch (\Throwable) {
-                continue;
+            } catch (\Throwable $e) {
+                Log::warning('[fcm] exception envoi', [
+                    'message' => $e->getMessage(),
+                    'token' => $tokenPreview,
+                ]);
             }
         }
 
         $invalidTokens = array_values(array_unique($invalidTokens));
         if (! empty($invalidTokens)) {
             DeviceToken::query()->whereIn('token', $invalidTokens)->delete();
+            Log::info('[fcm] tokens invalides supprimés', ['count' => count($invalidTokens)]);
         }
 
         return ['invalid_tokens' => $invalidTokens];
+    }
+
+    /**
+     * FCM_PROJECT_ID ou clé `project_id` du JSON compte de service (même fichier que FCM_CREDENTIALS).
+     */
+    private function resolveProjectId(): string
+    {
+        $fromEnv = (string) (config('services.fcm.project_id') ?? '');
+        if (! blank($fromEnv)) {
+            Log::debug('[fcm] configuration: project_id source=.env (FCM_PROJECT_ID)', [
+                'project_id' => $fromEnv,
+            ]);
+
+            return $fromEnv;
+        }
+
+        try {
+            $decoded = $this->loadServiceAccountFromCredentialsFile();
+            $pid = $decoded['project_id'] ?? null;
+            if (blank($pid)) {
+                Log::error('[fcm] configuration: le fichier credentials ne contient pas project_id', [
+                    'hint' => 'Ajoutez FCM_PROJECT_ID dans .env ou utilisez un JSON compte de service Firebase contenant project_id.',
+                ]);
+
+                return '';
+            }
+
+            Log::debug('[fcm] configuration: project_id source=credentials JSON (clé project_id)', [
+                'project_id' => (string) $pid,
+            ]);
+
+            return (string) $pid;
+        } catch (\Throwable $e) {
+            Log::error('[fcm] configuration: impossible de lire project_id (credentials manquants ou invalides)', [
+                'message' => $e->getMessage(),
+                'hint' => 'Définissez FCM_CREDENTIALS dans .env (chemin absolu ou relatif à la racine Laravel) et FCM_PROJECT_ID si besoin, puis php artisan config:clear.',
+            ]);
+
+            return '';
+        }
     }
 
     /**
@@ -305,22 +390,48 @@ class FcmService
     {
         $configured = config('services.fcm.credentials');
         if (blank($configured)) {
-            throw new \RuntimeException('FCM: définissez FCM_CREDENTIALS (chemin vers le fichier JSON du compte de service).');
+            Log::error('[fcm] configuration: FCM_CREDENTIALS non défini', [
+                'config_key' => 'services.fcm.credentials',
+                'hint' => 'Dans .env : FCM_CREDENTIALS=/chemin/vers/firebase-adminsdk-xxx.json (ou storage/app/... relatif à la racine du projet), puis php artisan config:clear.',
+            ]);
+            throw new \RuntimeException(
+                'FCM: FCM_CREDENTIALS non défini. Ajoutez la variable dans .env (voir services.fcm.credentials) et exécutez php artisan config:clear.'
+            );
         }
 
         $configured = (string) $configured;
 
         if (is_file($configured) && is_readable($configured)) {
+            $real = realpath($configured) ?: $configured;
+            Log::debug('[fcm] configuration: fichier credentials résolu (chemin absolu tel que fourni)', [
+                'path' => $real,
+            ]);
+
             return $configured;
         }
 
         $relativeToBase = base_path(trim($configured, '/'));
         if (is_file($relativeToBase) && is_readable($relativeToBase)) {
+            $real = realpath($relativeToBase) ?: $relativeToBase;
+            Log::debug('[fcm] configuration: fichier credentials résolu (relatif à base_path)', [
+                'env_value' => $configured,
+                'path' => $real,
+            ]);
+
             return $relativeToBase;
         }
 
+        Log::error('[fcm] configuration: fichier credentials introuvable ou illisible', [
+            'FCM_CREDENTIALS_env' => $configured,
+            'tried_as_absolute_path' => $configured,
+            'tried_via_base_path' => $relativeToBase,
+            'laravel_base_path' => base_path(),
+            'hint' => 'Vérifiez que le fichier existe, que PHP peut le lire (droits), et que le chemin est correct après config:clear.',
+        ]);
+
         throw new \RuntimeException(
-            'FCM: fichier introuvable ou illisible. Vérifiez FCM_CREDENTIALS: '.$configured
+            'FCM: fichier credentials introuvable ou illisible. Valeur FCM_CREDENTIALS='.$configured
+            .' — essayé aussi base_path: '.$relativeToBase
         );
     }
 

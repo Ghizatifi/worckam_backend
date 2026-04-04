@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\DeviceToken;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 
 class DeviceTokenController extends Controller
 {
@@ -32,6 +33,15 @@ class DeviceTokenController extends Controller
             ['token' => $validated['token']],
             $attributes,
         );
+
+        $t = $validated['token'];
+        $preview = strlen($t) > 12 ? substr($t, 0, 6).'…'.substr($t, -4) : $t;
+        Log::info('[devices] token enregistré', [
+            'user_id' => $request->user()->id,
+            'platform' => $deviceToken->platform,
+            'app_type' => $deviceToken->app_type,
+            'token_preview' => $preview,
+        ]);
 
         return response()->json([
             'state' => true,

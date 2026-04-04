@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\Profession;
 use App\Models\Worker;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -34,6 +35,7 @@ class WorkerController extends Controller
         $lat = (float) ($request->latitude ?? 24.7136);
         $lng = (float) ($request->longitude ?? 46.6753);
         $radiusKm = (float) ($request->radius_km ?? config('app.search_radius_km', 50));
+        $acceptLanguage = strtolower((string) $request->header('Accept-Language', 'ar'));
 
         $isSqlite = DB::connection()->getDriverName() === 'sqlite';
 
@@ -69,14 +71,32 @@ class WorkerController extends Controller
             'user_id' => $w->user_id,
             'name' => $w->user?->name,
             'phone' => $w->user?->phone,
-            'profession' => $w->profession?->name_ar ?? $w->profession?->name_fr,
-            'latitude' => $w->latitude,
-            'longitude' => $w->longitude,
+            'profession' => self::professionLabelForLocale($w->profession, $acceptLanguage),
+            'latitude' => $w->latitude !== null ? (float) $w->latitude : null,
+            'longitude' => $w->longitude !== null ? (float) $w->longitude : null,
             'image' => $w->image,
             'distance' => round($w->distance ?? 0, 2),
         ]);
 
         return response()->json(['state' => true, 'data' => ['data' => $data]]);
+    }
+
+    /**
+     * Libellé métier selon la langue du client (en-tête Accept-Language).
+     */
+    private static function professionLabelForLocale(?Profession $profession, string $acceptLanguageHeader): ?string
+    {
+        if ($profession === null) {
+            return null;
+        }
+        if (str_contains($acceptLanguageHeader, 'fr')) {
+            return $profession->name_fr ?? $profession->name_ar ?? $profession->name_en;
+        }
+        if (str_contains($acceptLanguageHeader, 'en')) {
+            return $profession->name_en ?? $profession->name_ar ?? $profession->name_fr;
+        }
+
+        return $profession->name_ar ?? $profession->name_fr ?? $profession->name_en;
     }
 
     public function show(int $id): \Illuminate\Http\JsonResponse

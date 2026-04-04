@@ -12,8 +12,11 @@ use App\Models\ServiceRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
 
 class ConversationController extends Controller
 {
@@ -60,19 +63,40 @@ class ConversationController extends Controller
 
     public function requestConversation(Request $request, int $id): JsonResponse
     {
-        $serviceRequest = ServiceRequest::with(['profession', 'worker.user'])->findOrFail($id);
+        try {
+            $serviceRequest = ServiceRequest::with(['profession', 'worker.user'])->findOrFail($id);
 
-        [$conversation, $meta] = $this->resolveConversationForRequest($request, $serviceRequest, true);
+            [$conversation, $meta] = $this->resolveConversationForRequest($request, $serviceRequest, true);
 
-        return response()->json([
-            'state' => true,
-            'data' => $this->formatConversation($conversation->load([
-                'customer',
-                'request.profession',
-                'request.worker.user',
-                'lastMessage.sender',
-            ]), $meta),
-        ]);
+            return response()->json([
+                'state' => true,
+                'data' => $this->formatConversation($conversation->load([
+                    'customer',
+                    'request.profession',
+                    'request.worker.user',
+                    'lastMessage.sender',
+                ]), $meta),
+            ]);
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return response()->json(['state' => false, 'msg' => 'Demande introuvable'], 404);
+        } catch (HttpExceptionInterface $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            Log::error('[request_details] GET requests/{id}/conversation failed', [
+                'route' => 'GET api/requests/{id}/conversation',
+                'request_id' => $id,
+                'user_id' => $request->user()?->id,
+                'message' => $e->getMessage(),
+                'exception' => $e::class,
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
+
+            return response()->json([
+                'state' => false,
+                'msg' => 'Impossible de charger la conversation',
+            ], 500);
+        }
     }
 
     public function messages(Request $request, int $id): JsonResponse
@@ -179,9 +203,16 @@ class ConversationController extends Controller
 
         if ($recipientUserId && $recipientUserId !== $senderId) {
             $rawText = trim((string) ($message->text ?? ''));
-            $notificationBody = $rawText !== ''
-                ? Str::limit($rawText, 120)
-                : 'Vous avez reçu un nouveau message';
+            if ($rawText !== '') {
+                $notificationBody = Str::limit($rawText, 120);
+            } else {
+                $notificationBody = match ($message->type) {
+                    'image' => 'Vous avez reçu une image',
+                    'audio' => 'Vous avez reçu un message vocal',
+                    'location' => 'Vous avez reçu une position',
+                    default => 'Vous avez reçu un nouveau message',
+                };
+            }
 
             $payload = [
                 'type' => 'chat_message',
@@ -199,7 +230,7 @@ class ConversationController extends Controller
                 payload: $payload,
                 appType: $recipientAppType,
                 priority: 'high',
-                channelId: 'chat_messages'
+                channelId: 'chat_messages_v2'
             );
         }
 

@@ -11,7 +11,7 @@ class NotifyRequestCreated implements ShouldQueue
 {
     public bool $afterCommit = true;
 
-    public string $queue = 'high';
+    public string $queue = 'default';
 
     public function handle(RequestCreated $event): void
     {

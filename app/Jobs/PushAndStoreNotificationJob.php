@@ -7,14 +7,11 @@ use App\Notifications\AppDatabaseNotification;
 use App\Services\FcmService;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Log;
 
 class PushAndStoreNotificationJob implements ShouldQueue
 {
     use Queueable;
-
-    public bool $afterCommit = true;
-
-    public string $queue = 'notifications_high';
 
     /**
      * @param  array<int, int|string>  $userIds
@@ -27,13 +24,21 @@ class PushAndStoreNotificationJob implements ShouldQueue
         private readonly array $payload = [],
         private readonly ?string $appType = null,
         private readonly string $priority = 'high',
-        private readonly string $channelId = 'default'
+        private readonly string $channelId = 'urgent_jobs'
     ) {
-        $this->onQueue('notifications_high');
+        // File `default` : `php artisan queue:work` sans option — ne pas redéclarer `$queue` (conflit avec Queueable en PHP 8.3+).
+        $this->onQueue('default');
+        $this->afterCommit();
     }
 
     public function handle(FcmService $fcmService): void
     {
+        Log::info('[push] PushAndStoreNotificationJob dispatch', [
+            'user_ids' => $this->userIds,
+            'app_type_filter' => $this->appType,
+            'payload_type' => $this->payload['type'] ?? null,
+        ]);
+
         $ids = collect($this->userIds)
             ->map(static fn ($id) => (int) $id)
             ->filter(static fn (int $id) => $id > 0)
@@ -42,6 +47,8 @@ class PushAndStoreNotificationJob implements ShouldQueue
             ->all();
 
         if (empty($ids)) {
+            Log::warning('[push] PushAndStoreNotificationJob: no valid user ids');
+
             return;
         }
 
@@ -66,5 +73,9 @@ class PushAndStoreNotificationJob implements ShouldQueue
                     $this->channelId
                 );
             });
+
+        Log::info('[push] PushAndStoreNotificationJob completed', [
+            'user_ids' => $ids,
+        ]);
     }
 }

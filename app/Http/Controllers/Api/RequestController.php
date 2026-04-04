@@ -15,9 +15,139 @@ use App\Models\ServiceRequest;
 use App\Models\ServiceRequestEvent;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
 
 class RequestController extends Controller
 {
+    /** @var array<string, bool>|null */
+    private static ?array $serviceRequestColumnExists = null;
+
+    private function serviceRequestHasColumn(string $column): bool
+    {
+        if (self::$serviceRequestColumnExists === null) {
+            self::$serviceRequestColumnExists = [];
+        }
+        if (! array_key_exists($column, self::$serviceRequestColumnExists)) {
+            self::$serviceRequestColumnExists[$column] = Schema::hasColumn('service_requests', $column);
+        }
+
+        return self::$serviceRequestColumnExists[$column];
+    }
+
+    /**
+     * Titres / corps / priorité FCM pour [request_status_changed] (canal request_updates_v2).
+     *
+     * @return array{title: string, body: string, priority: string}|null
+     */
+    private function statusChangePushPresentation(string $newStatus): ?array
+    {
+        return match ($newStatus) {
+            ServiceRequestStatus::EN_ROUTE->value => [
+                'title' => 'Ouvrier en route',
+                'body' => 'Votre ouvrier est en route.',
+                'priority' => 'normal',
+            ],
+            ServiceRequestStatus::ARRIVED->value => [
+                'title' => 'Ouvrier arrivé',
+                'body' => 'Votre ouvrier est arrivé.',
+                'priority' => 'high',
+            ],
+            ServiceRequestStatus::IN_PROGRESS->value => [
+                'title' => 'Travail commencé',
+                'body' => 'L’intervention a commencé.',
+                'priority' => 'normal',
+            ],
+            ServiceRequestStatus::COMPLETED->value => [
+                'title' => 'Demande terminée',
+                'body' => 'L’intervention est terminée.',
+                'priority' => 'high',
+            ],
+            ServiceRequestStatus::CANCELED->value => [
+                'title' => 'Demande annulée',
+                'body' => 'La demande a été annulée.',
+                'priority' => 'high',
+            ],
+            ServiceRequestStatus::REJECTED->value => [
+                'title' => 'Demande rejetée',
+                'body' => 'Votre demande a été rejetée.',
+                'priority' => 'high',
+            ],
+            default => null,
+        };
+    }
+
+    /**
+     * Notifie uniquement l’autre partie (client ↔ ouvrier), jamais l’acteur de la transition.
+     */
+    private function dispatchRequestStatusChangePush(
+        ServiceRequest $sr,
+        string $newStatus,
+        bool $isWorker,
+        int $actorUserId
+    ): void {
+        $presentation = $this->statusChangePushPresentation($newStatus);
+        if ($presentation === null) {
+            return;
+        }
+
+        $sr->loadMissing(['user', 'worker.user']);
+
+        $recipientUserId = null;
+        $recipientAppType = null;
+
+        if ($isWorker) {
+            $recipientUserId = $sr->user_id;
+            $recipientAppType = 'customer';
+        } elseif ($sr->worker?->user?->id) {
+            $recipientUserId = $sr->worker->user->id;
+            $recipientAppType = 'worker';
+        }
+
+        if (! $recipientUserId || $recipientUserId === $actorUserId) {
+            return;
+        }
+
+        PushAndStoreNotificationJob::dispatch(
+            userIds: [$recipientUserId],
+            title: $presentation['title'],
+            body: $presentation['body'],
+            payload: [
+                'type' => 'request_status_changed',
+                'request_id' => $sr->id,
+                'status' => $newStatus,
+                'deep_link' => "/request/{$sr->id}",
+            ],
+            appType: $recipientAppType,
+            priority: $presentation['priority'],
+            channelId: 'request_updates_v2'
+        );
+    }
+
+    /**
+     * Ignore les clés de timestamps absentes (migrations non exécutées) pour éviter SQLSTATE "no such column".
+     *
+     * @param  array<string, mixed>  $updates
+     * @return array<string, mixed>
+     */
+    private function filterServiceRequestUpdatePayload(array $updates): array
+    {
+        $optionalTimestamps = [
+            'accepted_at', 'on_the_way_at', 'arrived_at', 'started_at', 'completed_at', 'scheduled_at',
+        ];
+        $out = [];
+        foreach ($updates as $key => $value) {
+            if (in_array($key, $optionalTimestamps, true) && ! $this->serviceRequestHasColumn($key)) {
+                continue;
+            }
+            $out[$key] = $value;
+        }
+
+        return $out;
+    }
+
     public function store(Request $request): \Illuminate\Http\JsonResponse
     {
         $request->validate([
@@ -94,20 +224,41 @@ class RequestController extends Controller
 
     public function show(Request $request, int $id): \Illuminate\Http\JsonResponse
     {
-        $sr = ServiceRequest::with(['user', 'worker.user', 'profession', 'events.user'])->findOrFail($id);
+        try {
+            $sr = ServiceRequest::with(['user', 'worker.user', 'profession', 'events.user'])->findOrFail($id);
 
-        $isClient = $request->user()->id === $sr->user_id;
-        $worker = $request->user()->worker;
-        $isAssignedWorker = $worker && $sr->worker_id === $worker->id;
-        $isEligibleBroadcastWorker = $worker && $sr->worker_id === null
-            && $sr->profession_id === $worker->profession_id
-            && $sr->status === 'sent';
+            $isClient = $request->user()->id === $sr->user_id;
+            $worker = $request->user()->worker;
+            $isAssignedWorker = $worker && $sr->worker_id === $worker->id;
+            $isEligibleBroadcastWorker = $worker && $sr->worker_id === null
+                && $sr->profession_id === $worker->profession_id
+                && $sr->status === 'sent';
 
-        if (!$isClient && !$isAssignedWorker && !$isEligibleBroadcastWorker) {
-            abort(403);
+            if (! $isClient && ! $isAssignedWorker && ! $isEligibleBroadcastWorker) {
+                abort(403);
+            }
+
+            return response()->json(['state' => true, 'data' => $sr]);
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return response()->json(['state' => false, 'msg' => 'Demande introuvable'], 404);
+        } catch (HttpExceptionInterface $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            Log::error('[request_details] GET requests/{id} failed', [
+                'route' => 'GET api/requests/{id}',
+                'request_id' => $id,
+                'user_id' => $request->user()?->id,
+                'message' => $e->getMessage(),
+                'exception' => $e::class,
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
+
+            return response()->json([
+                'state' => false,
+                'msg' => 'Impossible de charger la demande',
+            ], 500);
         }
-
-        return response()->json(['state' => true, 'data' => $sr]);
     }
 
     /**
@@ -120,145 +271,129 @@ class RequestController extends Controller
             'note' => 'nullable|string',
         ]);
 
-        $sr = ServiceRequest::findOrFail($id);
-        $user = $request->user();
-        $isWorker = $user->isWorker() && $sr->worker_id === $user->worker?->id;
-        $isClient = $sr->user_id === $user->id;
+        try {
+            $sr = ServiceRequest::findOrFail($id);
+            $user = $request->user();
+            $isWorker = $user->isWorker() && $sr->worker_id === $user->worker?->id;
+            $isClient = $sr->user_id === $user->id;
 
-        if (!$isWorker && !$isClient) {
-            return response()->json(['state' => false, 'msg' => 'Non autorisé'], 403);
-        }
+            if (! $isWorker && ! $isClient) {
+                return response()->json(['state' => false, 'msg' => 'Non autorisé'], 403);
+            }
 
-        $newStatus = $request->status;
-        // Accept client alias: worker_on_the_way => en_route
-        if ($newStatus === 'worker_on_the_way') {
-            $newStatus = ServiceRequestStatus::EN_ROUTE->value;
-        }
-        $currentStatus = $sr->status;
+            $newStatus = $request->status;
+            // Accept client alias: worker_on_the_way => en_route
+            if ($newStatus === 'worker_on_the_way') {
+                $newStatus = ServiceRequestStatus::EN_ROUTE->value;
+            }
+            $currentStatus = $sr->status;
 
-        // Empêcher toute modification après un statut terminal.
-        if (in_array($currentStatus, [
-            ServiceRequestStatus::COMPLETED->value,
-            ServiceRequestStatus::CANCELED->value,
-            ServiceRequestStatus::REJECTED->value,
-        ], true)) {
-            return response()->json([
-                'state' => false,
-                'msg' => 'Modification impossible: demande terminee',
-            ], 422);
-        }
+            // Empêcher toute modification après un statut terminal.
+            if (in_array($currentStatus, [
+                ServiceRequestStatus::COMPLETED->value,
+                ServiceRequestStatus::CANCELED->value,
+                ServiceRequestStatus::REJECTED->value,
+            ], true)) {
+                return response()->json([
+                    'state' => false,
+                    'msg' => 'Modification impossible: demande terminee',
+                ], 422);
+            }
 
-        // Idempotent: même statut → pas de mise à jour, pas de notification.
-        if ($newStatus === $currentStatus) {
+            // Idempotent: même statut → pas de mise à jour, pas de notification.
+            if ($newStatus === $currentStatus) {
+                return response()->json([
+                    'state' => true,
+                    'msg' => 'Statut mis à jour',
+                    'data' => $sr->load(['events.user']),
+                ]);
+            }
+
+            // Vérifier transition valide
+            if (! ServiceRequestStatus::canTransition($currentStatus, $newStatus, $isWorker)) {
+                return response()->json([
+                    'state' => false,
+                    'msg' => "Transition invalide: {$currentStatus} → {$newStatus}",
+                ], 422);
+            }
+
+            // Set timestamp for this step
+            $timestampUpdates = ['status' => $newStatus];
+            switch ($newStatus) {
+                case ServiceRequestStatus::ACCEPTED->value:
+                    $timestampUpdates['accepted_at'] = now();
+                    break;
+                case ServiceRequestStatus::EN_ROUTE->value:
+                    $timestampUpdates['on_the_way_at'] = now();
+                    break;
+                case ServiceRequestStatus::ARRIVED->value:
+                    $timestampUpdates['arrived_at'] = now();
+                    break;
+                case ServiceRequestStatus::IN_PROGRESS->value:
+                    $timestampUpdates['started_at'] = now();
+                    break;
+                case ServiceRequestStatus::COMPLETED->value:
+                    $timestampUpdates['completed_at'] = now();
+                    break;
+            }
+
+            $timestampUpdates = $this->filterServiceRequestUpdatePayload($timestampUpdates);
+
+            $sr = DB::transaction(function () use ($sr, $timestampUpdates, $currentStatus, $newStatus, $user, $request, $isWorker) {
+                $sr->update($timestampUpdates);
+
+                $this->logEvent($sr, $currentStatus, $newStatus, $user->id, $request->note);
+
+                if ($isWorker && $user->worker) {
+                    if ($newStatus === ServiceRequestStatus::ACCEPTED->value) {
+                        $user->worker->update(['busy' => true]);
+                    } elseif (ServiceRequestStatus::isTerminal($newStatus)) {
+                        $user->worker->update(['busy' => false]);
+                    }
+                }
+
+                if ($newStatus === ServiceRequestStatus::ACCEPTED->value) {
+                    event(new RequestAccepted($sr));
+                    event(new JobTaken($sr));
+                } elseif ($newStatus === ServiceRequestStatus::CANCELED->value) {
+                    event(new RequestCanceled($sr, $user->id));
+                } elseif ($newStatus === ServiceRequestStatus::REJECTED->value) {
+                    event(new RequestRejectedFinal($sr, $user->id));
+                } else {
+                    event(new RequestStatusChanged($sr, $currentStatus, $newStatus));
+                }
+
+                return $sr;
+            });
+
+            // Push + BDD : vraie transition uniquement (déjà filtré ci-dessus), autre participant seulement,
+            // après commit (dispatch hors transaction ; le job a afterCommit = true).
+            $this->dispatchRequestStatusChangePush($sr, $newStatus, $isWorker, $user->id);
+
             return response()->json([
                 'state' => true,
                 'msg' => 'Statut mis à jour',
                 'data' => $sr->load(['events.user']),
             ]);
-        }
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return response()->json(['state' => false, 'msg' => 'Demande introuvable'], 404);
+        } catch (Throwable $e) {
+            Log::error('[request_details] PATCH requests/{id}/status failed', [
+                'route' => 'PATCH api/requests/{id}/status',
+                'request_id' => $id,
+                'user_id' => $request->user()?->id,
+                'payload' => $request->only(['status', 'note']),
+                'message' => $e->getMessage(),
+                'exception' => $e::class,
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
 
-        // Vérifier transition valide
-        if (!ServiceRequestStatus::canTransition($currentStatus, $newStatus, $isWorker)) {
             return response()->json([
                 'state' => false,
-                'msg' => "Transition invalide: {$currentStatus} → {$newStatus}",
-            ], 422);
+                'msg' => 'Erreur lors de la mise à jour du statut',
+            ], 500);
         }
-
-        // Set timestamp for this step
-        $timestampUpdates = ['status' => $newStatus];
-        switch ($newStatus) {
-            case ServiceRequestStatus::ACCEPTED->value:
-                $timestampUpdates['accepted_at'] = now();
-                break;
-            case ServiceRequestStatus::EN_ROUTE->value:
-                $timestampUpdates['on_the_way_at'] = now();
-                break;
-            case ServiceRequestStatus::ARRIVED->value:
-                $timestampUpdates['arrived_at'] = now();
-                break;
-            case ServiceRequestStatus::IN_PROGRESS->value:
-                $timestampUpdates['started_at'] = now();
-                break;
-            case ServiceRequestStatus::COMPLETED->value:
-                $timestampUpdates['completed_at'] = now();
-                break;
-        }
-
-        $sr = DB::transaction(function () use ($sr, $timestampUpdates, $currentStatus, $newStatus, $user, $request, $isWorker) {
-            $sr->update($timestampUpdates);
-
-            $this->logEvent($sr, $currentStatus, $newStatus, $user->id, $request->note);
-
-            if ($isWorker && $user->worker) {
-                if ($newStatus === ServiceRequestStatus::ACCEPTED->value) {
-                    $user->worker->update(['busy' => true]);
-                } elseif (ServiceRequestStatus::isTerminal($newStatus)) {
-                    $user->worker->update(['busy' => false]);
-                }
-            }
-
-            if ($newStatus === ServiceRequestStatus::ACCEPTED->value) {
-                event(new RequestAccepted($sr));
-                event(new JobTaken($sr));
-            } elseif ($newStatus === ServiceRequestStatus::CANCELED->value) {
-                event(new RequestCanceled($sr, $user->id));
-            } elseif ($newStatus === ServiceRequestStatus::REJECTED->value) {
-                event(new RequestRejectedFinal($sr, $user->id));
-            } else {
-                event(new RequestStatusChanged($sr, $currentStatus, $newStatus));
-            }
-
-            return $sr;
-        });
-
-        // Notification uniquement sur vraie transition et statuts cibles.
-        $notifiableStatuses = [
-            ServiceRequestStatus::EN_ROUTE->value,
-            ServiceRequestStatus::ARRIVED->value,
-            ServiceRequestStatus::IN_PROGRESS->value,
-            ServiceRequestStatus::COMPLETED->value,
-        ];
-
-        // Notification push + BDD : uniquement en_route, arrived, in_progress, completed,
-        // après commit (dispatch hors transaction ; le job a afterCommit = true).
-        if (in_array($newStatus, $notifiableStatuses, true)) {
-            $sr->loadMissing(['user', 'worker.user']);
-
-            $recipientUserId = null;
-            $recipientAppType = null;
-
-            if ($isWorker) {
-                $recipientUserId = $sr->user_id;
-                $recipientAppType = 'customer';
-            } elseif ($sr->worker?->user?->id) {
-                $recipientUserId = $sr->worker->user->id;
-                $recipientAppType = 'worker';
-            }
-
-            if ($recipientUserId) {
-                PushAndStoreNotificationJob::dispatch(
-                    userIds: [$recipientUserId],
-                    title: 'Mise à jour de la demande',
-                    body: 'Statut: '.$newStatus,
-                    payload: [
-                        'type' => 'request_status_changed',
-                        'request_id' => $sr->id,
-                        'status' => $newStatus,
-                        'deep_link' => "/request/{$sr->id}",
-                    ],
-                    appType: $recipientAppType,
-                    priority: 'normal',
-                    channelId: 'request_updates'
-                );
-            }
-        }
-
-        return response()->json([
-            'state' => true,
-            'msg' => 'Statut mis à jour',
-            'data' => $sr->load(['events.user']),
-        ]);
     }
 
     // Méthodes legacy (compatibilité)
@@ -293,11 +428,11 @@ class RequestController extends Controller
                 }
 
                 $fromStatus = $sr->status;
-                $sr->update([
+                $sr->update($this->filterServiceRequestUpdatePayload([
                     'status' => ServiceRequestStatus::ACCEPTED->value,
                     'worker_id' => $user->worker->id,
                     'accepted_at' => now(),
-                ]);
+                ]));
 
                 $this->logEvent($sr, $fromStatus, ServiceRequestStatus::ACCEPTED->value, $user->id);
 
@@ -316,6 +451,21 @@ class RequestController extends Controller
                 'state' => false,
                 'msg' => 'Demande introuvable',
             ], 404);
+        } catch (Throwable $e) {
+            Log::error('[request_details] POST requests/{id}/accept failed', [
+                'route' => 'POST api/requests/{id}/accept',
+                'request_id' => $id,
+                'user_id' => $user->id,
+                'message' => $e->getMessage(),
+                'exception' => $e::class,
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
+
+            return response()->json([
+                'state' => false,
+                'msg' => 'Erreur lors de l\'acceptation de la demande',
+            ], 500);
         }
 
         if (($result['ok'] ?? false) !== true) {
@@ -325,23 +475,8 @@ class RequestController extends Controller
         /** @var ServiceRequest $serviceRequest */
         $serviceRequest = $result['service_request']->loadMissing('user');
 
-        if ($serviceRequest->user_id) {
-            PushAndStoreNotificationJob::dispatch(
-                userIds: [$serviceRequest->user_id],
-                title: 'Demande acceptée',
-                body: 'Votre ouvrier a accepté la mission',
-                payload: [
-                    'type' => 'job_accepted',
-                    'request_id' => $serviceRequest->id,
-                    'status' => 'accepted',
-                    'deep_link' => "/request/{$serviceRequest->id}",
-                    'app_type' => 'customer',
-                ],
-                appType: 'customer',
-                priority: 'high',
-                channelId: 'request_updates'
-            );
-        }
+        // Push + BDD : géré par [NotifyRequestAccepted] sur [RequestAccepted] (listener synchrone après commit).
+        // Évite le doublon avec [PushAndStoreNotificationJob] (file) qui ne s’exécutait pas sans worker.
 
         return response()->json([
             'state' => true,

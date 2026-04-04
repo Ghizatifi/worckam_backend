@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Casts\SafeDatetime;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -19,7 +20,7 @@ class ServiceRequestEvent extends Model
     ];
 
     protected $casts = [
-        'created_at' => 'datetime',
+        'created_at' => SafeDatetime::class,
     ];
 
     public function serviceRequest(): BelongsTo

@@ -43,10 +43,13 @@ return [
     |                    JSON du compte de service téléchargé depuis Firebase Console
     |                    (ex. storage/app/firebase-service-account.json).
     | Ne jamais commiter ce fichier ni mettre son contenu dans le code.
+    |
+    | En production : définir FCM_PROJECT_ID et FCM_CREDENTIALS dans .env, puis
+    | php artisan config:clear && php artisan optimize:clear
     */
     'fcm' => [
-        'project_id' => env('FCM_PROJECT_ID'),
-        'credentials' => env('FCM_CREDENTIALS'),
+        'project_id' => filled(env('FCM_PROJECT_ID')) ? trim((string) env('FCM_PROJECT_ID')) : null,
+        'credentials' => filled(env('FCM_CREDENTIALS')) ? trim((string) env('FCM_CREDENTIALS')) : null,
     ],
 
 ];

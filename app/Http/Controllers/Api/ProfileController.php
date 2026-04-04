@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 
 class ProfileController extends Controller
 {
@@ -70,13 +71,44 @@ class ProfileController extends Controller
 
     public function updateLocation(Request $request): \Illuminate\Http\JsonResponse
     {
-        $request->validate(['latitude' => 'required|numeric', 'longitude' => 'required|numeric']);
-        $worker = $request->user()->worker;
+        // Alias courants côté mobile : lat / lng
+        $lat = $request->input('latitude', $request->input('lat'));
+        $lng = $request->input('longitude', $request->input('lng'));
+
+        $validated = validator(
+            ['latitude' => $lat, 'longitude' => $lng],
+            [
+                'latitude' => 'required|numeric|between:-90,90',
+                'longitude' => 'required|numeric|between:-180,180',
+            ]
+        )->validate();
+
+        $user = $request->user();
+        $worker = $user->worker;
         if (!$worker) {
             return response()->json(['state' => false, 'msg' => 'Not a worker'], 403);
         }
-        $worker->update($request->only(['latitude', 'longitude']));
-        return response()->json(['state' => true]);
+
+        $worker->update([
+            'latitude' => (float) $validated['latitude'],
+            'longitude' => (float) $validated['longitude'],
+        ]);
+        $worker->refresh();
+
+        Log::info('worker.location.updated', [
+            'user_id' => $user->id,
+            'worker_id' => $worker->id,
+            'latitude' => $worker->latitude,
+            'longitude' => $worker->longitude,
+        ]);
+
+        return response()->json([
+            'state' => true,
+            'data' => [
+                'latitude' => (float) $worker->latitude,
+                'longitude' => (float) $worker->longitude,
+            ],
+        ]);
     }
 
     public function updateVisibility(Request $request): \Illuminate\Http\JsonResponse

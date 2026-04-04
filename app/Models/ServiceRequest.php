@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Casts\SafeDatetime;
+use App\Casts\SafeJsonArray;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
@@ -17,14 +19,14 @@ class ServiceRequest extends Model
     ];
 
     protected $casts = [
-        'images' => 'array',
-        'scheduled_at' => 'datetime',
+        'images' => SafeJsonArray::class,
+        'scheduled_at' => SafeDatetime::class,
         'urgent' => 'boolean',
-        'accepted_at' => 'datetime',
-        'on_the_way_at' => 'datetime',
-        'arrived_at' => 'datetime',
-        'started_at' => 'datetime',
-        'completed_at' => 'datetime',
+        'accepted_at' => SafeDatetime::class,
+        'on_the_way_at' => SafeDatetime::class,
+        'arrived_at' => SafeDatetime::class,
+        'started_at' => SafeDatetime::class,
+        'completed_at' => SafeDatetime::class,
     ];
 
     public function user(): BelongsTo
